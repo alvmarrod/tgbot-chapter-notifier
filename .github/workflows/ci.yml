@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: dev-requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r dev-requirements.txt
+
+      - name: Tests
+        run: python -m unittest discover -s tests -p "*_test.py"
+
+      # Releases are cut by bumping version.txt in a PR. The release gate only
+      # runs when the version actually changes.
+      - name: Release gate
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "${{ github.base_ref }}"
+          base_version=$(git show FETCH_HEAD:version.txt | tr -d '[:space:]')
+          version=$(tr -d '[:space:]' < version.txt)
+          if [ "$version" = "$base_version" ]; then
+            echo "No version bump; skipping the release gate."
+            exit 0
+          fi
+          VERSION="$version" python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+
+          version = os.environ["VERSION"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              r"^## \[" + re.escape(version) + r"\](?:\s|$).*?(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          if not pattern.search(text):
+              sys.exit(f"CHANGELOG.md missing section for {version}")
+          PY
+          if git ls-remote --tags origin "refs/tags/v$version" | grep -q .; then
+            echo "Tag v$version already exists." >&2
+            exit 1
+          fi
